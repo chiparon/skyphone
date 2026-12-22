@@ -98,6 +98,7 @@ class OverlayService : Service() {
     private var created = false
     private var opened = 0L
     private var permissions = 0L
+    private var recovery = ReconnectPolicy()
     private var watchdog: Job? = null
     var muted = false
         private set
@@ -187,6 +188,7 @@ class OverlayService : Service() {
     }
 
     private fun startSession(resultCode: Int, data: Intent, receipt: String?) {
+        recovery = ReconnectPolicy()
         accountRejected = false
         failure = ""
         lastStopReason = ""
@@ -234,7 +236,9 @@ class OverlayService : Service() {
 
         lateinit var rtc: SkydiveRtcClient
         rtc = SkydiveRtcClient(this) { event ->
-            handler.post { if (rtcClient === rtc) onRtcEvent(event) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                if (rtcClient === rtc) onRtcEvent(event)
+            } else handler.post { if (rtcClient === rtc) onRtcEvent(event) }
         }
         rtcClient = rtc
         val (helper, observer) = rtc.createCapturerObserver()
@@ -266,8 +270,28 @@ class OverlayService : Service() {
             canDispatchPhysical = { healthGuard.canDispatchPhysical },
         )
 
+        fun connect() {
+            if (creds.isExpired()) return fail("登录已失效")
+            sessionJob = scope.launch {
+                try {
+                    rtc.connect(creds, proxyUrl, model)
+                } catch (e: Exception) {
+                    if (rtcClient !== rtc || e is kotlinx.coroutines.CancellationException) return@launch
+                    OverlayLog.e("Skydive 建联失败", e)
+                    val code = (e as? SkydiveHttpException)?.status
+                    accountRejected = code == 401
+                    when {
+                        ReconnectPolicy.transient(e) -> retry()
+                        accountRejected -> fail("登录已失效")
+                        code == 429 -> fail("额度或请求频率受限，请稍后重试")
+                        else -> fail("连接失败，请检查网络和账号")
+                    }
+                }
+            }
+        }
+        recovery.connecting(SystemClock.elapsedRealtime())
+        val network = getSystemService(android.net.ConnectivityManager::class.java)
         watchdog = scope.launch {
-            val deadline = SystemClock.elapsedRealtime() + 30000
             while (rtcClient === rtc) {
                 delay(200)
                 if (rtcClient !== rtc) return@launch
@@ -276,25 +300,43 @@ class OverlayService : Service() {
                 }
                 checkAccessibilityHealth(SystemClock.elapsedRealtime())
                 if (rtcClient !== rtc) return@launch
-                if (status == SessionStatus.CONNECTING && SystemClock.elapsedRealtime() > deadline) {
-                    return@launch fail("连接超时，请检查网络和麦克风", "connect_timeout")
+                when (recovery.tick(SystemClock.elapsedRealtime(), network.activeNetwork != null)) {
+                    ReconnectPolicy.Action.CONNECT -> connect()
+                    ReconnectPolicy.Action.REPLACE -> detachPeer()
+                    ReconnectPolicy.Action.GIVE_UP -> return@launch fail("重连超时，请检查网络后重新共享")
+                    ReconnectPolicy.Action.WAIT -> Unit
                 }
             }
         }
-        sessionJob = scope.launch {
-            runCatching {
-                rtc.connect(creds, proxyUrl, model)
-            }.onFailure { e ->
-                if (rtcClient !== rtc || e is kotlinx.coroutines.CancellationException) return@onFailure
-                OverlayLog.e("Skydive 建联失败", e)
-                accountRejected = (e as? SkydiveHttpException)?.status == 401
-                fail(if (accountRejected) "登录已失效" else "连接中断，请重试")
-            }
+        connect()
+    }
+
+    private fun retry() {
+        when (recovery.failed(SystemClock.elapsedRealtime())) {
+            ReconnectPolicy.Action.REPLACE -> detachPeer()
+            ReconnectPolicy.Action.GIVE_UP -> fail("多次重连失败，请稍后重试")
+            else -> Unit
         }
+    }
+
+    private fun detachPeer() {
+        OverlayLog.i("Network interrupted; retaining projection for reconnect")
+        created = false
+        sessionJob?.cancel()
+        sessionJob = null
+        commandJob?.cancel()
+        while (commandChannel.tryReceive().isSuccess) { /* Never replay old gestures. */ }
+        resetStatus?.let { handler.removeCallbacks(it) }
+        resetStatus = null
+        rtcClient?.disconnectPeerOnly()
+        setStatus(SessionStatus.CONNECTING)
+        val label = if (muted) "正在重连 · 已静音" else "正在重连"
+        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(label)) }
     }
 
     private fun ready() {
         if (!created || !sampled || status != SessionStatus.CONNECTING) return
+        recovery.ready(SystemClock.elapsedRealtime())
         val elapsed = SystemClock.elapsedRealtime() - opened
         OverlayLog.i("voice readyMs=$elapsed permissionsMs=$permissions netStartMs=${elapsed - permissions}")
         setStatus(SessionStatus.CONNECTED)
@@ -373,8 +415,12 @@ class OverlayService : Service() {
                 }
                 commandChannel.trySend(work)
             }
-            is RtcEvent.StateChanged -> if (event.state.endsWith(": FAILED") ||
-                event.state.endsWith(": DISCONNECTED")) fail("网络已断开")
+            is RtcEvent.StateChanged -> when (event.state.substringAfter(": ")) {
+                "FAILED" -> retry()
+                "DISCONNECTED" -> recovery.network(false, SystemClock.elapsedRealtime())
+                "CONNECTED", "COMPLETED" -> recovery.network(true, SystemClock.elapsedRealtime())
+            }
+            RtcEvent.ChannelLost -> retry()
             is RtcEvent.InputAccepted, is RtcEvent.Info -> Unit
             is RtcEvent.ServerError -> fail(if (event.code == "rate_limit_exceeded")
                 "额度不足，请稍后重试" else "服务异常，请重试")
@@ -470,6 +516,7 @@ class OverlayService : Service() {
 
     fun stopSession(reason: String) {
         OverlayLog.i("Stopping session reason=$reason")
+        recovery.stop()
         lastStopReason = reason
         healthGuard.stop()
         if (SkyAccessibilityService.onConnectionChanged != null) {
@@ -535,7 +582,7 @@ class OverlayService : Service() {
                     // NotificationCompat.EXTRA_REQUEST_PROMOTED_ONGOING (platform constant hidden in SDK 36).
                     extras.putBoolean("android.requestPromotedOngoing", true)
                 }
-                if (text != "连接中") addAction(Notification.Action.Builder(null,
+                if (status != SessionStatus.CONNECTING && text != "连接中") addAction(Notification.Action.Builder(null,
                     if (muted) "恢复麦克风" else "静音", control(MUTE)).build())
                 addAction(Notification.Action.Builder(null, "停止", control(STOP)).build())
             }

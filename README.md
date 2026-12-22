@@ -50,7 +50,7 @@ On Android 13+, the signed APK runs standalone without a computer, USB or ADB. *
 <sub>First-run guide · Microphone permission prompt (简体中文)<br />Android 16 emulator · test build, idle</sub>
 </div>
 
-During a session, audio and screen content go to the cloud. Muting the microphone keeps screen sharing active. Stop the session to end sharing.
+During a session, audio and screen content go to the cloud. Muting the microphone keeps screen sharing active. Stop the session to end sharing. During a network interruption, the standalone Android app keeps screen capture active and automatically retries for up to three minutes (six attempts maximum). A new connection may lose the previous conversation context. Tap Stop to cancel recovery.
 
 <a id="desktop-app"></a>
 

@@ -61,6 +61,7 @@ sealed interface RtcEvent {
     ) : RtcEvent
     data class StateChanged(val state: String) : RtcEvent
     data class ServerError(val code: String?, val message: String?) : RtcEvent
+    data object ChannelLost : RtcEvent
     data object ServerClosed : RtcEvent
     data class Info(val message: String) : RtcEvent
 }
@@ -89,7 +90,7 @@ class SkydiveRtcClient(
     private var audioDeviceModule: JavaAudioDeviceModule? = null
     private var statsJob: Job? = null
     private var connectStartMs = 0L
-    private var firstSample = true
+    @Volatile private var firstSample = true
     private val meter = TurnMeter { line -> scope.launch { OverlayLog.i(line) } }
     @Volatile private var muted = false
 
@@ -120,7 +121,8 @@ class SkydiveRtcClient(
 
     fun firstAction() = meter.response(SystemClock.elapsedRealtime(), false)
 
-    private var iceGatheringDone = CompletableDeferred<Unit>()
+    private var generation = 0L
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     @Volatile
     var isChannelOpen: Boolean = false
@@ -198,7 +200,18 @@ class SkydiveRtcClient(
     ) {
         disconnectPeerOnly()
         connectStartMs = SystemClock.elapsedRealtime()
-        iceGatheringDone = CompletableDeferred()
+        val iceGatheringDone = CompletableDeferred<Unit>()
+        val epoch = generation
+        // A disposed peer may have already queued commands or a close callback.
+        val emit: (RtcEvent) -> Unit = { event ->
+            main.post {
+                if (epoch == generation) {
+                    if (event == RtcEvent.ChannelOpen) isChannelOpen = true
+                    if (event == RtcEvent.ChannelLost) isChannelOpen = false
+                    onEvent(event)
+                }
+            }
+        }
 
         val f = ensureFactory()
         val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -209,12 +222,12 @@ class SkydiveRtcClient(
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                 OverlayLog.i("ICE state: $state (+${SystemClock.elapsedRealtime() - connectStartMs}ms)")
-                onEvent(RtcEvent.StateChanged("ICE: $state"))
+                emit(RtcEvent.StateChanged("ICE: $state"))
             }
 
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {
                 OverlayLog.i("PeerConnection state: $state (+${SystemClock.elapsedRealtime() - connectStartMs}ms)")
-                onEvent(RtcEvent.StateChanged("PC: $state"))
+                emit(RtcEvent.StateChanged("PC: $state"))
             }
 
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -292,11 +305,10 @@ class SkydiveRtcClient(
             override fun onStateChange() {
                 val state = dc.state()
                 OverlayLog.i("DataChannel skydive_v1 state=$state (+${SystemClock.elapsedRealtime() - connectStartMs}ms)")
-                isChannelOpen = state == DataChannel.State.OPEN
-                if (isChannelOpen) {
-                    onEvent(RtcEvent.ChannelOpen)
+                if (state == DataChannel.State.OPEN) {
+                    emit(RtcEvent.ChannelOpen)
                 } else if (state == DataChannel.State.CLOSED) {
-                    onEvent(RtcEvent.ServerClosed)
+                    emit(RtcEvent.ChannelLost)
                 }
             }
 
@@ -305,7 +317,7 @@ class SkydiveRtcClient(
                 val bytes = ByteArray(buffer.data.remaining())
                 buffer.data.get(bytes)
                 val text = String(bytes, StandardCharsets.UTF_8)
-                handleServerMessage(text)
+                handleServerMessage(text, emit)
             }
         })
         dataChannel = dc
@@ -352,7 +364,7 @@ class SkydiveRtcClient(
         return dc.send(DataChannel.Buffer(buf, false))
     }
 
-    private fun handleServerMessage(raw: String) {
+    private fun handleServerMessage(raw: String, onEvent: (RtcEvent) -> Unit) {
         val now = SystemClock.elapsedRealtime()
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (val type = json.optString("type")) {
@@ -518,9 +530,14 @@ class SkydiveRtcClient(
             }, desc)
         }
 
-    private fun disconnectPeerOnly() {
+    // Retain the same tracks, capturer and MediaProjection across peer replacements.
+    fun disconnectPeerOnly() {
+        generation++
+        sessionId = null
+        duck(false)
         statsJob?.cancel()
         isChannelOpen = false
+        runCatching { dataChannel?.unregisterObserver() }
         runCatching { dataChannel?.dispose() }
         dataChannel = null
         runCatching { peerConnection?.close() }
